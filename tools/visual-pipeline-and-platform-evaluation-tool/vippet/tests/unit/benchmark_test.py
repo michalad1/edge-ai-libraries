@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 import json
 import unittest
 from unittest.mock import patch, MagicMock
@@ -571,6 +574,159 @@ class TestBenchmarkMetrics(unittest.TestCase):
         if labels is not None:
             metric["labels"] = labels
         return metric
+
+    def test_latency_samples_are_filtered_and_deduplicated(self) -> None:
+        own_labels = {"job_id": "own-job", "stream_id": "stream-1"}
+        average = {
+            **self._metric("pipeline_latency_avg_ms", 10.0, own_labels),
+            "timestamp": 1000,
+        }
+        peak = {
+            **self._metric("pipeline_latency_max_ms", 116.46, own_labels),
+            "timestamp": 1000,
+        }
+        later_average = {**average, "timestamp": 2000}
+        parsed = [
+            {"timestamp": 3000, "metrics": [later_average]},
+            {
+                "timestamp": 4000,
+                "metrics": [
+                    average,
+                    peak,
+                    {
+                        **self._metric(
+                            "pipeline_latency_max_ms",
+                            1000.0,
+                            {"job_id": "other-job", "stream_id": "stream-1"},
+                        ),
+                        "timestamp": 1000,
+                    },
+                    self._metric("cpu_usage_user", 20.0),
+                ],
+            },
+            {"timestamp": 5000, "metrics": [average, peak]},
+        ]
+        original = json.dumps(parsed)
+
+        selected = metrics.prepare_latency_metrics(parsed, "own-job", {"stream-1"})
+
+        self.assertEqual([event["timestamp"] for event in selected], [1000, 2000])
+        self.assertEqual(sum(len(event["metrics"]) for event in selected), 3)
+        self.assertEqual(metrics.latency_avg_ms(selected), 10.0)
+        self.assertEqual(metrics.latency_max_ms(selected), 116.46)
+        self.assertEqual(json.dumps(parsed), original)
+        self.assertEqual(metrics.cpu_usage(parsed), 20.0)
+
+    def test_latency_samples_without_own_job_return_none(self) -> None:
+        parsed = [{"metrics": [self._metric("pipeline_latency_max_ms", 1000.0)]}]
+
+        selected = metrics.prepare_latency_metrics(parsed, "own-job")
+
+        self.assertEqual(selected, [])
+        self.assertIsNone(metrics.latency_avg_ms(selected))
+        self.assertIsNone(metrics.latency_max_ms(selected))
+
+    def test_latency_duplicate_updates_keep_latest_value(self) -> None:
+        sample = {
+            **self._metric(
+                "pipeline_latency_avg_ms",
+                10.0,
+                {"job_id": "own-job", "stream_id": "stream-1"},
+            ),
+            "timestamp": 1000,
+        }
+        parsed = [
+            {"metrics": [sample]},
+            {"metrics": [{**sample, "fields": {"value": 20.0}}]},
+        ]
+
+        selected = metrics.prepare_latency_metrics(parsed, "own-job")
+
+        self.assertEqual(metrics.latency_avg_ms(selected), 20.0)
+
+    def test_latency_filter_rejects_invalid_identity_and_samples(self) -> None:
+        sample = {
+            **self._metric(
+                "pipeline_latency_max_ms",
+                100.0,
+                {"job_id": "own-job", "stream_id": "stream-1"},
+            ),
+            "timestamp": 1000,
+        }
+        invalid_samples = [
+            {**sample, "labels": {"job_id": "own-job"}},
+            {**sample, "labels": {"job_id": "own-job", "stream_id": "stream-2"}},
+            {**sample, "labels": {"job_id": "own-job", "stream_id": ["stream-1"]}},
+            {**sample, "timestamp": None},
+            {**sample, "timestamp": "1000"},
+            {**sample, "timestamp": True},
+            {**sample, "timestamp": float("inf")},
+            {**sample, "fields": {"value": float("nan")}},
+            {**sample, "fields": {"value": -1.0}},
+        ]
+
+        for invalid_sample in invalid_samples:
+            with self.subTest(sample=invalid_sample):
+                selected = metrics.prepare_latency_metrics(
+                    [{"metrics": [invalid_sample]}], "own-job", {"stream-1"}
+                )
+                self.assertEqual(selected, [])
+        self.assertEqual(
+            metrics.prepare_latency_metrics([{"metrics": [sample]}], None), []
+        )
+        self.assertEqual(
+            metrics.prepare_latency_metrics([{"metrics": [sample]}], "own-job", set()),
+            [],
+        )
+
+    def test_latency_identity_includes_all_labels(self) -> None:
+        samples = [
+            {
+                **self._metric(
+                    "pipeline_latency_max_ms",
+                    value,
+                    {"job_id": "own-job", "stream_id": stream, "host": host},
+                ),
+                "timestamp": 1000,
+            }
+            for stream, host, value in [
+                ("stream-1", "host-1", 10.0),
+                ("stream-2", "host-1", 20.0),
+                ("stream-1", "host-2", 30.0),
+            ]
+        ]
+
+        selected = metrics.prepare_latency_metrics([{"metrics": samples}], "own-job")
+
+        self.assertEqual(len(selected[0]["metrics"]), 3)
+        self.assertEqual(metrics.latency_max_ms(selected), 30.0)
+
+    def test_latency_average_trims_each_stream_in_time_order(self) -> None:
+        parsed = []
+        for timestamp in reversed(range(10)):
+            parsed.append(
+                {
+                    "metrics": [
+                        {
+                            **self._metric(
+                                "pipeline_latency_avg_ms",
+                                value,
+                                {"job_id": "own-job", "stream_id": stream},
+                            ),
+                            "timestamp": timestamp,
+                        }
+                        for stream, value in [
+                            ("stream-1", 1000.0 if timestamp in {0, 9} else 10.0),
+                            ("stream-2", 2000.0 if timestamp in {0, 9} else 30.0),
+                        ]
+                    ]
+                }
+            )
+
+        selected = metrics.prepare_latency_metrics(parsed, "own-job")
+
+        self.assertEqual(metrics.latency_avg_ms(selected), 20.0)
+        self.assertEqual(metrics.latency_max_ms(selected), None)
 
     def test_extracts_usage_metrics_including_latency_average(self):
         parsed_metrics = metrics.parse_metrics_text(

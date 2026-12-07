@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 """Telegraf/InfluxDB metric parsing and per-engine usage extraction for benchmarks.
 
 This module contains the pure functions used by ``BenchmarkManager`` to turn the
@@ -10,6 +13,7 @@ All functions are side-effect free and operate on already parsed metric events
 
 import json
 import logging
+import math
 import statistics
 
 logger = logging.getLogger("benchmark_metrics")
@@ -63,6 +67,69 @@ def parse_metrics_text(metrics_text: str | None) -> list[dict]:
         f"parse_metrics_text: Parsed {len(result)} dict items from {len(parsed)} total items"
     )
     return result
+
+
+def prepare_latency_metrics(
+    parsed_metrics: list[dict],
+    job_id: str | None,
+    stream_ids: set[str] | None = None,
+) -> list[dict]:
+    """Select this job's latency samples, deduplicate and order by sample time.
+
+    Repeated SSE snapshots share the metric timestamp, not the event timestamp.
+    The last valid version wins when a snapshot updates an existing sample.
+    Missing job, stream or sample-time identity is not eligible for aggregation.
+    Raw events and host utilization metrics are left untouched.
+    """
+    if not job_id:
+        return []
+
+    samples: dict[tuple[str, str, float], dict] = {}
+    names = {_LATENCY_METRIC, _LATENCY_MAX_METRIC, _LATENCY_MIN_METRIC}
+    for event in parsed_metrics:
+        entries = event.get("metrics")
+        if not isinstance(entries, list):
+            continue
+        for metric in entries:
+            if not isinstance(metric, dict):
+                continue
+            name = metric.get("name")
+            if not isinstance(name, str) or name not in names:
+                continue
+            labels = metric.get("labels")
+            if not isinstance(labels, dict) or labels.get("job_id") != job_id:
+                continue
+            if not all(
+                isinstance(key, str) and isinstance(value, str)
+                for key, value in labels.items()
+            ):
+                continue
+            stream_id = labels.get("stream_id")
+            if not isinstance(stream_id, str) or not stream_id:
+                continue
+            if stream_ids is not None and stream_id not in stream_ids:
+                continue
+            timestamp = metric.get("timestamp")
+            if (
+                not isinstance(timestamp, (int, float))
+                or isinstance(timestamp, bool)
+                or not math.isfinite(timestamp)
+                or timestamp < 0
+            ):
+                continue
+            value = _extract_metric_field_value(metric, name)
+            if value is None or not math.isfinite(value) or value < 0:
+                continue
+            key = (name, json.dumps(labels, sort_keys=True), timestamp)
+            samples[key] = metric
+
+    events: dict[float, list[dict]] = {}
+    for (_, _, timestamp), sample in samples.items():
+        events.setdefault(timestamp, []).append(sample)
+    return [
+        {"timestamp": timestamp, "metrics": events[timestamp]}
+        for timestamp in sorted(events)
+    ]
 
 
 def _extract_metric_field_value(metric: dict, field_key: str) -> float | None:
@@ -291,8 +358,8 @@ def power_usage(parsed_metrics: list[dict]) -> float | None:
 
 
 def latency_avg_ms(parsed_metrics: list[dict]) -> float | None:
-    """Average per-frame pipeline latency (milliseconds) from ``pipeline_latency_avg_ms``."""
-    values: list[float] = []
+    """Mean of interval averages after edge trimming each stream separately."""
+    stream_values: dict[str | None, list[float]] = {}
 
     for event in parsed_metrics:
         metrics = event.get("metrics")
@@ -305,9 +372,18 @@ def latency_avg_ms(parsed_metrics: list[dict]) -> float | None:
 
             value = _extract_metric_field_value(metric, _LATENCY_METRIC)
             if value is not None:
-                values.append(value)
+                labels = metric.get("labels")
+                stream_id = (
+                    labels.get("stream_id") if isinstance(labels, dict) else None
+                )
+                stream_values.setdefault(stream_id, []).append(value)
 
-    return _mean_of_trimmed(values)
+    values = [
+        value
+        for samples in stream_values.values()
+        for value in _trim_metric_edge_values(samples)
+    ]
+    return sum(values) / len(values) if values else None
 
 
 def latency_avg_stddev_ms(parsed_metrics: list[dict]) -> float | None:

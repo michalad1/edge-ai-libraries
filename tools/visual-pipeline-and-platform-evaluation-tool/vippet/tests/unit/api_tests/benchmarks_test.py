@@ -1,15 +1,19 @@
+# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
+import json
 import os
 import shutil
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 import httpx
 from fastapi import FastAPI
 
 import database
 from api.routes.benchmarks import router as benchmarks_router
+from managers.benchmark_manager import BenchmarkManager
 from orm_models import (
     BenchmarkSuite,
     BenchmarkSuiteRun,
@@ -130,6 +134,130 @@ class TestBenchmarkRunDetailsAPI(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["metrics"], METRICS_JSON)
+
+    async def test_persisted_latency_uses_only_unique_samples_of_own_streams(
+        self,
+    ) -> None:
+        samples = [
+            {
+                "name": name,
+                "labels": {"job_id": "test-case-job", "stream_id": "stream-1"},
+                "timestamp": timestamp,
+                "value": value,
+            }
+            for timestamp, average, minimum, maximum in [
+                (1000, 10.0, 5.0, 100.0),
+                (2000, 30.0, 7.0, 116.46),
+            ]
+            for name, value in [
+                ("pipeline_latency_avg_ms", average),
+                ("pipeline_latency_min_ms", minimum),
+                ("pipeline_latency_max_ms", maximum),
+            ]
+        ]
+        samples.extend(
+            [
+                {
+                    **sample,
+                    "labels": {"job_id": "other-job", "stream_id": "stream-1"},
+                    "value": 1000.0,
+                }
+                for sample in samples[:3]
+            ]
+        )
+        samples.append(
+            {
+                "name": "pipeline_latency_max_ms",
+                "timestamp": 1000,
+                "value": 2000.0,
+                "labels": {"job_id": "test-case-job", "stream_id": "unexpected-stream"},
+            }
+        )
+        samples.append({"name": "cpu_usage_user", "value": 20.0})
+        metrics_text = json.dumps(
+            [
+                {"timestamp": 3000, "metrics": samples},
+                {"timestamp": 4000, "metrics": samples},
+            ]
+        )
+
+        with patch(
+            "managers.benchmark_manager.async_session_maker",
+            database.async_session_maker,
+        ):
+            await BenchmarkManager()._persist_test_case_result(
+                suite_run_id=1,
+                test_case_run_id=self.test_case_run_id,
+                start_time_ms=1000,
+                execution_time_ms=2000,
+                total_fps=30.0,
+                metrics_text=metrics_text,
+                cancelled=False,
+                latency_stream_ids={"stream-1"},
+            )
+
+        response = await self.client.get(
+            f"/benchmarks/test-suite/run/1/test/{self.test_case_run_id}"
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        self.assertEqual(data["latency_avg_ms"], 20.0)
+        self.assertEqual(data["latency_avg_stddev_ms"], 10.0)
+        self.assertEqual(data["latency_max_ms"], 116.46)
+        self.assertAlmostEqual(data["latency_max_stddev_ms"], 8.23)
+        self.assertEqual(data["latency_min_ms"], 5.0)
+        self.assertEqual(data["latency_min_stddev_ms"], 1.0)
+        self.assertEqual(data["cpu_usage"], 20.0)
+        self.assertEqual(data["metrics"], metrics_text)
+
+    async def test_empty_tracer_streams_do_not_use_retained_latency(self) -> None:
+        metrics_text = json.dumps(
+            [
+                {
+                    "metrics": [
+                        {
+                            "name": "pipeline_latency_max_ms",
+                            "timestamp": 1000,
+                            "value": 1000.0,
+                            "labels": {
+                                "job_id": "test-case-job",
+                                "stream_id": "stream-1",
+                            },
+                        }
+                    ]
+                }
+            ]
+        )
+        with patch(
+            "managers.benchmark_manager.async_session_maker",
+            database.async_session_maker,
+        ):
+            await BenchmarkManager()._persist_test_case_result(
+                suite_run_id=1,
+                test_case_run_id=self.test_case_run_id,
+                start_time_ms=1000,
+                execution_time_ms=2000,
+                total_fps=30.0,
+                metrics_text=metrics_text,
+                cancelled=False,
+                latency_stream_ids=set(),
+            )
+
+        response = await self.client.get(
+            f"/benchmarks/test-suite/run/1/test/{self.test_case_run_id}"
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        for name in (
+            "latency_avg_ms",
+            "latency_avg_stddev_ms",
+            "latency_max_ms",
+            "latency_max_stddev_ms",
+            "latency_min_ms",
+            "latency_min_stddev_ms",
+        ):
+            self.assertIsNone(data[name])
+        self.assertEqual(data["metrics"], metrics_text)
 
 
 if __name__ == "__main__":

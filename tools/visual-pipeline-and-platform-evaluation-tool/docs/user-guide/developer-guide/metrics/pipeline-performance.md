@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: (C) 2026 Intel Corporation -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Pipeline Performance
 
 This article describes how ViPPET collects and reports pipeline-level performance metrics: throughput (FPS),
@@ -124,27 +127,36 @@ and `DLSPS2_GST_TRACERS`, as described in [How latency_tracer is activated](#how
 job, `_MetricsSSECollector` (`vippet/managers/tests_manager.py`) subscribes to the metrics-manager SSE stream
 (`/metrics/stream`) and records every event; the result carries them as JSON text in `metrics`. Test cases run
 sequentially within a suite, but the stream polls all exposed Prometheus series. Collection and aggregation do not
-filter by `job_id` or deduplicate samples, so retained samples from earlier jobs, samples from overlapping runs, and
-repeated values across polls can contribute to the statistics. Disabling latency collection or the server's tracer
-stops new latency samples but does not exclude retained series from benchmark results. The latency fields appear as
+filter host utilization samples by `job_id` or deduplicate them. Raw snapshots can contain retained samples from
+earlier jobs and repeated values across polls. Latency aggregation separately filters these snapshots to the test
+case's `job_id` and, when available, the stream IDs reported by the completed performance job's tracer map. An empty
+tracer map admits no streams. The latency fields appear as
 `pipeline_latency_avg_ms`, `pipeline_latency_min_ms`, and `pipeline_latency_max_ms` in these snapshots.
 
 **Aggregating.** `BenchmarkManager._persist_test_case_result()` parses the events with
-`benchmark_metrics.parse_metrics_text()` and computes six values with the functions of
-`vippet/managers/benchmark_metrics.py`. Samples of all streams of the test case are pooled:
+`benchmark_metrics.parse_metrics_text()` and prepares latency samples using
+`benchmark_metrics.prepare_latency_metrics()`. Only samples with the matching job, a nonempty stream ID, a valid
+numeric metric timestamp, string-valued labels and a finite nonnegative value are admitted. The timestamp of the
+metric is used, not the timestamp of the SSE snapshot. Samples are deduplicated by metric name, the complete set of
+labels and metric timestamp; the last valid version wins if the same sample is updated. Equal values at different
+timestamps remain distinct samples. Accepted samples are ordered by metric timestamp before computing six values
+with the functions of `vippet/managers/benchmark_metrics.py`:
 
 | Column (`BenchmarkTestCaseRun`) | Source metric             | Aggregation                                                                                 |
 |---------------------------------|---------------------------|---------------------------------------------------------------------------------------------|
 | `latency_max_ms`                | `pipeline_latency_max_ms` | `max()` of all samples                                                                      |
 | `latency_max_stddev_ms`         | `pipeline_latency_max_ms` | Population standard deviation (`statistics.pstdev`) of all samples                          |
-| `latency_avg_ms`                | `pipeline_latency_avg_ms` | Mean after dropping the first and last `TRIM_FRACTION` (10%) of samples in order of arrival |
+| `latency_avg_ms`                | `pipeline_latency_avg_ms` | Mean after trimming 10% at each end per stream, in sample-time order                        |
 | `latency_avg_stddev_ms`         | `pipeline_latency_avg_ms` | Population standard deviation of all samples (not trimmed)                                  |
 | `latency_min_ms`                | `pipeline_latency_min_ms` | `min()` of all samples                                                                      |
 | `latency_min_stddev_ms`         | `pipeline_latency_min_ms` | Population standard deviation of all samples                                                |
 
-Each value is `None` when no sample of its metric was recorded. The trimming of `latency_avg_ms` is the same as for
-the averaged utilization metrics (CPU, GPU, memory, power) and drops warm-up and shutdown samples; it is skipped when
-there are too few samples to trim. The raw events stay in the `metrics` column of the test case run.
+Each value is `None` when no eligible sample of its metric was recorded; foreign or unidentified latency samples
+are never used as a fallback. The average pools the remaining interval averages from all streams without weighting
+by frame count. Edge trimming is skipped for a stream with too few samples and is not a fixed-duration warm-up.
+Maximum and minimum latency and all standard deviations use every eligible deduplicated sample, including startup
+and shutdown samples. Host utilization aggregation is unchanged. Raw events stay unmodified in the `metrics`
+column of the test case run. Existing stored statistics are not automatically recalculated by this change.
 
 **Storing and exposing.** The six values are nullable `Float` columns of the `BenchmarkTestCaseRun` ORM model
 (`vippet/orm_models.py`) and fields of the `BenchmarkTestCaseRun` API schema (`vippet/api/api_schemas.py`). They are

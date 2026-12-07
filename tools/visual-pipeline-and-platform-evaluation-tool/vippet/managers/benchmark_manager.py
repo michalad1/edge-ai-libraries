@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 import asyncio
 import logging
 import os
@@ -519,6 +522,7 @@ class BenchmarkManager:
         total_fps: float | None,
         metrics_text: str | None,
         cancelled: bool,
+        latency_stream_ids: set[str] | None = None,
     ) -> None:
         if async_session_maker is None:
             raise RuntimeError("Database not initialized. Call init_db() first.")
@@ -557,17 +561,20 @@ class BenchmarkManager:
             test_case_run.media_usage = metrics.media_usage(parsed_metrics)
             test_case_run.memory_usage = metrics.memory_usage(parsed_metrics)
             test_case_run.power_usage = metrics.power_usage(parsed_metrics)
-            test_case_run.latency_avg_ms = metrics.latency_avg_ms(parsed_metrics)
+            latency_metrics = metrics.prepare_latency_metrics(
+                parsed_metrics, test_case_run.job_id, latency_stream_ids
+            )
+            test_case_run.latency_avg_ms = metrics.latency_avg_ms(latency_metrics)
             test_case_run.latency_avg_stddev_ms = metrics.latency_avg_stddev_ms(
-                parsed_metrics
+                latency_metrics
             )
-            test_case_run.latency_max_ms = metrics.latency_max_ms(parsed_metrics)
+            test_case_run.latency_max_ms = metrics.latency_max_ms(latency_metrics)
             test_case_run.latency_max_stddev_ms = metrics.latency_max_stddev_ms(
-                parsed_metrics
+                latency_metrics
             )
-            test_case_run.latency_min_ms = metrics.latency_min_ms(parsed_metrics)
+            test_case_run.latency_min_ms = metrics.latency_min_ms(latency_metrics)
             test_case_run.latency_min_stddev_ms = metrics.latency_min_stddev_ms(
-                parsed_metrics
+                latency_metrics
             )
             if (
                 total_fps is not None
@@ -734,7 +741,10 @@ class BenchmarkManager:
 
                 perf_status = TestsManager().get_job_status(planned.performance_job_id)
                 execution_time_ms: int | None = None
+                latency_stream_ids: set[str] | None = None
                 if isinstance(perf_status, InternalPerformanceJobStatus):
+                    if perf_status.latency_tracer_metrics is not None:
+                        latency_stream_ids = set(perf_status.latency_tracer_metrics)
                     if perf_status.end_time is not None:
                         execution_time_ms = (
                             perf_status.end_time - perf_status.start_time
@@ -752,6 +762,7 @@ class BenchmarkManager:
                         total_fps=result.get("total_fps"),
                         metrics_text=result.get("metrics"),
                         cancelled=bool(result.get("cancelled", False)),
+                        latency_stream_ids=latency_stream_ids,
                     )
                 )
 
